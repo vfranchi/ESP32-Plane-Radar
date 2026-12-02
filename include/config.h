@@ -24,6 +24,19 @@ constexpr unsigned long kWifiConnectingFrameMs = 50;
 constexpr unsigned long kWifiDownGraceMs = 4000;
 /** Minimum interval between background reconnect tries. */
 constexpr unsigned long kWifiReconnectIntervalMs = 15000;
+/**
+ * Half-open link detection. WiFi.status() can stay WL_CONNECTED while every
+ * TCP/TLS handshake dies: the driver keeps the association, the path does not
+ * carry data, and nothing in the drop path above ever fires. The feed poll is
+ * the only probe already being paid for, so its socket-layer failures drive
+ * this. At the 5 s poll interval, 4 in a row is ~20 s of dead traffic with the
+ * radar still drawing a stale frame.
+ */
+constexpr uint16_t kLinkFailStreakLimit = 4;
+/** Half-open links a non-blocking nudge may fail to cure before the board reboots. */
+constexpr uint8_t kLinkNudgesBeforeRestart = 1;
+/** Serial link-health line cadence (ms); DEBUG builds only. */
+constexpr unsigned long kWifiHealthLogMs = 5000;
 
 // --- BOOT button (ESP32-C3 Super Mini, active LOW) ---
 constexpr gpio_num_t kBootPin = GPIO_NUM_9;

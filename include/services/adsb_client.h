@@ -170,4 +170,16 @@ void setPollFn(PollFn fn);
 /** Fetch aircraft within fetch_radius_km of center_lat/lon from adsb.fi. */
 bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km);
 
+/**
+ * Feed polls that died at the socket/TLS layer, in a row. A link that reports
+ * WL_CONNECTED while every handshake fails looks exactly like this, and it is
+ * the only evidence the board has that the path is gone (see the liveness
+ * watchdog in main.cpp). Reset on any poll whose HTTP response came back or on
+ * clearLinkFailStreak().
+ */
+uint16_t linkFailStreak();
+/** Feed polls that completed in this boot; any change means the link works. */
+uint32_t linkOkCount();
+void clearLinkFailStreak();
+
 }  // namespace services::adsb

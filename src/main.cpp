@@ -12,6 +12,7 @@
 #include "hardware/display.h"
 #include "services/adsb_client.h"
 #include "services/fa_client.h"
+#include "services/link_watchdog.h"
 #include "services/opensky_fallback.h"
 #include "services/wall_clock.h"
 #include "services/fetch_watchdog.h"
@@ -48,6 +49,14 @@ unsigned long g_last_reconnect_ms = 0;
 unsigned long g_last_redraw_ms = 0;
 // millis() when the fetch was asked to give up; 0 = no abort pending.
 unsigned long g_fetch_abort_ms = 0;
+// Link liveness. WiFi.status() can sit at WL_CONNECTED through a half-open link:
+// the driver keeps the association while every TCP/TLS handshake dies, so the
+// drop path below never fires and the radar draws a stale frame until a manual
+// reset. The feed poll is the only probe already being paid for, so its
+// socket-layer failures are what escalate here.
+uint8_t g_link_nudges_since_ok = 0;
+uint32_t g_link_ok_seen = 0;
+unsigned long g_wifi_health_ms = 0;
 
 void showRadarIfConnected() {
   if (WiFi.status() != WL_CONNECTED) {
@@ -278,6 +287,56 @@ void adsbFetchTask(void*) {
 }
 
 /**
+ * Liveness for a link that lies. kLinkFailStreakLimit feed polls dying at the
+ * socket/TLS layer with WiFi.status() still CONNECTED is a half-open link: nudge
+ * the driver (non-blocking, keeps the radio and the credentials). If a fresh
+ * streak of the same size follows with no successful poll in between, the nudge
+ * did not cure it and the board reboots into a clean association -- NVS keeps
+ * WiFi, location and range, so it comes back configured.
+ *
+ * Real HTTP errors (404/429/500) never reach this: they came back over a working
+ * link, so adsb::noteLinkResult() clears the streak instead. A rate limit must
+ * not be able to reboot the board.
+ */
+void linkWatchdog() {
+  // A successful poll is the only proof the link works, so it clears the nudges
+  // spent on this outage: a link that recovers and dies again earns a fresh nudge
+  // instead of a reboot.
+  const uint32_t ok = services::adsb::linkOkCount();
+  if (ok != g_link_ok_seen) {
+    g_link_ok_seen = ok;
+    g_link_nudges_since_ok = 0;
+  }
+
+  const services::link::Limits limits{config::kLinkFailStreakLimit,
+                                      config::kLinkNudgesBeforeRestart};
+  const services::link::Action action = services::link::linkWatchdogStep(
+      WiFi.status() == WL_CONNECTED, services::adsb::linkFailStreak(),
+      g_link_nudges_since_ok, limits);
+  if (action == services::link::Action::kNone) {
+    return;
+  }
+  services::adsb::clearLinkFailStreak();
+
+  if (action == services::link::Action::kRestart) {
+    Serial.printf("wifi: link still dead after a nudge (%u nudges, rssi %d dBm) "
+                  "-- restarting the board\n",
+                  static_cast<unsigned>(g_link_nudges_since_ok),
+                  static_cast<int>(WiFi.RSSI()));
+    Serial.flush();
+    ESP.restart();
+  }
+
+  ++g_link_nudges_since_ok;
+  Serial.printf("wifi: link looks dead under WL_CONNECTED -- %u feed polls failed at "
+                "the socket/TLS layer, rssi %d dBm, drops %lu; nudging the driver\n",
+                static_cast<unsigned>(config::kLinkFailStreakLimit),
+                static_cast<int>(WiFi.RSSI()),
+                static_cast<unsigned long>(wifiDrops()));
+  wifiLinkNudge();
+}
+
+/**
  * Master timeout for the fetch. Its own timeouts do not cover a socket read
  * parked by a weak or dropped link, which is what left the display stuck on
  * "fetching" until a manual reboot. Past kAdsbFetchMasterTimeoutMs the fetch is
@@ -360,6 +419,7 @@ void loop() {
     }
   }
   wifiLoop();
+  linkWatchdog();
   adsbWatchdog();
   services::mqtt::loop();
 
@@ -419,6 +479,26 @@ void loop() {
   if (millis() - g_loop_log_ms >= 1000UL) {
     g_loop_log_ms = millis();
 #ifdef DEBUG
+    // Link-health heartbeat: the state the drop log cannot show, because a
+    // half-open link never changes WiFi.status(). linkfails is the streak that
+    // drives linkWatchdog(); if it climbs while status says CONNECTED, the radio
+    // hears the AP but the AP (or the path) does not hear the radar.
+    if (millis() - g_wifi_health_ms >= config::kWifiHealthLogMs) {
+      g_wifi_health_ms = millis();
+      Serial.printf(
+          "wifi health: %s, ip %s, rssi %d dBm, %s for %lu.%lu s, drops %lu, "
+          "nudges %lu, linkfails %u/%u, ac %u\n",
+          wifiStatusName(WiFi.status()), WiFi.localIP().toString().c_str(),
+          static_cast<int>(WiFi.RSSI()),
+          WiFi.status() == WL_CONNECTED ? "up" : "down",
+          (millis() - wifiStatusSinceMs()) / 1000UL,
+          ((millis() - wifiStatusSinceMs()) % 1000UL) / 100UL,
+          static_cast<unsigned long>(wifiDrops()),
+          static_cast<unsigned long>(wifiLinkNudges()),
+          static_cast<unsigned>(services::adsb::linkFailStreak()),
+          static_cast<unsigned>(config::kLinkFailStreakLimit),
+          static_cast<unsigned>(services::adsb::aircraftCount()));
+    }
     Serial.printf("loop: avg %lu us, max %lu us, %lu iters\n",
                   g_loop_sum_us / g_loop_iters, g_loop_max_us, g_loop_iters);
     // Largest free block, not just the free total: the TLS handshake needs one

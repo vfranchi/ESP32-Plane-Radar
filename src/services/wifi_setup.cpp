@@ -23,6 +23,15 @@
 #include "ui/radar_range.h"
 #include "ui/status_screens.h"
 
+/**
+ * 19.5 dBm, not the 8.5 dBm this board used to run at. RSSI only measures what
+ * the radar HEARS: at 8.5 dBm the AP barely heard IT, which produces a link that
+ * associates, keeps WL_CONNECTED, and then drops mid-TLS (start_ssl_client -1 /
+ * -29312, MQTT rc=-2/-4). If the SuperMini browns out under the peak current,
+ * step down to WIFI_POWER_15dBm -- not back to 8.5, that is below the noise.
+ */
+constexpr wifi_power_t kTxPower = WIFI_POWER_19_5dBm;
+
 portMUX_TYPE s_boot_mux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool s_boot_tap_pending = false;
 volatile bool s_boot_is_down = false;
@@ -298,7 +307,7 @@ void resetWifiCredentials() {
 }
 
 void onConfigPortalApStarted(WiFiManager*) {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setTxPower(kTxPower);
   statusScreenPortal();
 #ifdef WM_MDNS
   if (MDNS.begin(config::kPortalHostname)) {
@@ -361,7 +370,7 @@ void stopLanWebPortal() {
 }
 
 void prepareSta() {
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setTxPower(kTxPower);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(WIFI_PS_NONE);
   WiFi.setAutoReconnect(true);
@@ -537,7 +546,7 @@ bool wifiReconnect() {
   return connectSavedNetwork(true);
 }
 
-// --- Wi-Fi status log -------------------------------------------------------
+// --- Wi-Fi status log + link statistics -------------------------------------
 // One line per CHANGE, never per loop: a flapping link would otherwise fill the
 // log, and the serial write blocks at 115200 -- printing at 4 Hz would perturb
 // the frame budget it is supposed to be diagnosing.
@@ -547,15 +556,16 @@ bool wifiReconnect() {
 // WiFi.status() and mean completely different things, so the handler below is
 // what makes the line worth reading.
 //
-// Compiled only with DEBUG defined (platformio.ini); the quiet build has no
-// handler, no state and an empty tick.
-#ifdef DEBUG
+// The counters exist in EVERY build -- the link-health heartbeat (main.cpp) and
+// the MQTT diagnostics read them, and incrementing one on an event costs
+// nothing. Only the per-change serial line is compiled out of the quiet build.
 static bool s_wifi_log_attached = false;
 static bool s_wifi_log_seen = false;
 static wl_status_t s_wifi_log_status = WL_IDLE_STATUS;
 static uint32_t s_wifi_log_ip = 0;
 static unsigned long s_wifi_log_since_ms = 0;
 static uint32_t s_wifi_drops = 0;
+static uint32_t s_wifi_nudges = 0;
 static volatile uint8_t s_wifi_reason = 0;
 static volatile bool s_wifi_reason_fresh = false;
 
@@ -567,7 +577,7 @@ static void onWifiStatusEvent(arduino_event_t* event) {
   }
 }
 
-static const char* wifiStatusName(wl_status_t status) {
+const char* wifiStatusName(int status) {
   switch (status) {
     case WL_IDLE_STATUS:
       return "IDLE";
@@ -595,6 +605,7 @@ static uint32_t wifiIpWord() {
          (static_cast<uint32_t>(ip[2]) << 8) | static_cast<uint32_t>(ip[3]);
 }
 
+#ifdef DEBUG
 /** Seconds with one decimal, as printed in the log line. */
 static void formatSeconds(unsigned long ms, char* out, size_t out_len) {
   snprintf(out, out_len, "%lu.%lu s", ms / 1000UL, (ms % 1000UL) / 100UL);
@@ -639,6 +650,7 @@ static void logWifiStatusChange(wl_status_t status, uint32_t ip) {
   s_wifi_log_ip = ip;
   s_wifi_log_since_ms = millis();
 }
+#endif  // DEBUG
 
 void wifiStatusLogTick() {
   if (!s_wifi_log_attached) {
@@ -651,13 +663,36 @@ void wifiStatusLogTick() {
   if (s_wifi_log_seen && status == s_wifi_log_status && ip == s_wifi_log_ip) {
     return;
   }
+#ifdef DEBUG
   logWifiStatusChange(status, ip);
+#else
+  // Quiet build: same state machine, no serial write.
+  s_wifi_reason_fresh = false;
+  s_wifi_log_seen = true;
+  s_wifi_log_status = status;
+  s_wifi_log_ip = ip;
+  s_wifi_log_since_ms = millis();
+#endif
 }
 
-#else
-/** Compiled out: define DEBUG (platformio.ini) to get the Wi-Fi transitions. */
-void wifiStatusLogTick() {}
-#endif
+uint32_t wifiDrops() { return s_wifi_drops; }
+uint32_t wifiLinkNudges() { return s_wifi_nudges; }
+unsigned long wifiStatusSinceMs() { return s_wifi_log_since_ms; }
+
+/**
+ * Non-blocking cure for a half-open link: WiFi.status() says CONNECTED, the path
+ * does not carry data. Deliberately NOT wifiReconnect() -- that one blocks for up
+ * to 45 s inside delay() and drops the radio to WIFI_OFF between attempts, which
+ * kills the driver's own reassociation. This keeps the radio on and the
+ * credentials in place and only asks the driver to associate again, so the render
+ * loop keeps running while it happens.
+ */
+bool wifiLinkNudge() {
+  ++s_wifi_nudges;
+  WiFi.disconnect(false, false);  // keep radio on, keep stored credentials
+  WiFi.reconnect();
+  return true;
+}
 
 void wifiLoop() {
   wifiStatusLogTick();

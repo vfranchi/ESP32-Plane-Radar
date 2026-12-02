@@ -1,4 +1,5 @@
 #include "services/adsb_client.h"
+#include "services/link_watchdog.h"
 
 #include <esp_heap_caps.h>
 #include "services/nearest_aircraft.h"
@@ -47,6 +48,29 @@ volatile bool s_fetch_active = false;
 volatile unsigned long s_fetch_start_ms = 0;
 // Set by requestFetchAbort() to break the in-flight fetch out of its waits.
 volatile bool s_fetch_abort = false;
+
+// Link health, fed by the two poll entry points. A non-positive HTTP code means
+// the request never made it through the socket/TLS layer -- the only signature a
+// half-open link leaves behind, because WiFi.status() keeps saying CONNECTED.
+// A real HTTP error (404, 429, 500) came back over a working link, so it CLEARS
+// the streak instead of escalating: a rate limit must never reboot the board.
+volatile uint16_t s_link_fail_streak = 0;
+volatile uint32_t s_link_ok_count = 0;
+
+static void noteLinkResult(bool ok, int http_code) {
+  if (ok) {
+    s_link_fail_streak = 0;
+    ++s_link_ok_count;
+    return;
+  }
+  if (services::link::isLinkFailureCode(http_code)) {
+    if (s_link_fail_streak < 0xFFFF) {
+      ++s_link_fail_streak;
+    }
+  } else {
+    s_link_fail_streak = 0;
+  }
+}
 
 // The one TLS session, shared by the area fetch and the target lookup: both are on
 // opendata.adsb.fi, so a second session would only buy a second pair of 16 KB mbedtls
@@ -584,10 +608,13 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
   }
 
   JsonDocument doc;
+  int http_code = 0;
   if (!getJsonDocument(s_client, s_http, url, "adsb", doc, filter, /*keep_alive=*/true,
-                       &s_socket_reused)) {
+                       &s_socket_reused, nullptr, nullptr, &http_code)) {
+    noteLinkResult(false, http_code);
     return false;
   }
+  noteLinkResult(true, http_code);
   // Every response carries Date: that is the board's only clock.
   services::clock::setFromHttpDate(s_http.header("Date").c_str(), millis());
 
@@ -626,6 +653,10 @@ bool fetchUpdate(double center_lat, double center_lon, float fetch_radius_km) {
 unsigned long targetUpdateMs() { return s_target_update_ms; }
 
 bool targetFromFallback() { return s_target_from_fallback; }
+
+uint16_t linkFailStreak() { return s_link_fail_streak; }
+uint32_t linkOkCount() { return s_link_ok_count; }
+void clearLinkFailStreak() { s_link_fail_streak = 0; }
 
 bool targetValid() {
   bool valid = false;
@@ -679,10 +710,13 @@ bool fetchTarget(const char* id, bool is_hex) {
   }
 
   JsonDocument doc;
+  int http_code = 0;
   if (!getJsonDocument(s_client, s_http, url, "adsb-target", doc, filter,
-                       /*keep_alive=*/true, nullptr)) {
+                       /*keep_alive=*/true, nullptr, nullptr, nullptr, &http_code)) {
+    noteLinkResult(false, http_code);
     return false;  // the request itself failed; the caller keeps the previous state
   }
+  noteLinkResult(true, http_code);
   services::clock::setFromHttpDate(s_http.header("Date").c_str(), millis());
 
   Aircraft found{};
